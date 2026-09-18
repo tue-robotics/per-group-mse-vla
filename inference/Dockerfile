@@ -58,8 +58,21 @@ COPY inference/local_smoke_test.py /opt/policy/local_smoke_test.py
 # The server expects the checkpoint to be mounted at /checkpoint by the
 # operator. The startup command reads $POLICY_CHECKPOINT_PATH so a
 # different mount point can be used without rebuilding the image.
+#
+# Action output width is chosen by --action-layout (POLICY_ACTION_LAYOUT):
+#   hsr11 -> (T, 11) full body : arm(5) + gripper(1) + head(2) + base(3)
+#   arm6  -> (T, 6)  arm only  : arm(5) + gripper(1)  (head/base columns dropped)
+# Default is hsr11 so the robot receives the head+base columns. Actuation of
+# head/base is still gated client-side by enable_head_motion / enable_base_motion
+# in the ROS vla.yaml, so hsr11 is safe even when the robot should stay arm-only.
+#
+# POLICY_STATE_INDICES selects which robot-state columns feed the checkpoint and
+# MUST match the checkpoint's state dim: use 0,1,2,3,4,5 for a 6-D (arm+gripper)
+# state checkpoint, or 0,1,2,3,4,5,6,7 for an 8-D (arm+gripper+head) state.
+# To serve arm-only instead, set POLICY_ACTION_LAYOUT=arm6.
 ENV POLICY_CHECKPOINT_PATH=/checkpoint \
-    POLICY_STATE_INDICES=0,1,2,3,4,5
+    POLICY_STATE_INDICES=0,1,2,3,4,5 \
+    POLICY_ACTION_LAYOUT=hsr11
 EXPOSE 8000
 
-CMD ["sh", "-c", "python policy_server.py --checkpoint ${POLICY_CHECKPOINT_PATH} --host 0.0.0.0 --port 8000 --state-indices ${POLICY_STATE_INDICES}"]
+CMD ["sh", "-c", "python policy_server.py --checkpoint ${POLICY_CHECKPOINT_PATH} --host 0.0.0.0 --port 8000 --action-layout ${POLICY_ACTION_LAYOUT} --state-indices ${POLICY_STATE_INDICES}"]
