@@ -219,6 +219,14 @@ class Server:
         LOG.info("Policy server ready on %s with policy=%s state_dim=%d action_dim=%d",
                  device, policy_type, self.state_dim, self.action_dim)
 
+        # One-shot diagnostic: dump the base(3) action-stat magnitudes so the
+        # operator can decide velocity vs pose_delta on the ROS side without
+        # guessing. See log_base_action_stats() for interpretation guidance.
+        try:
+            self.log_base_action_stats()
+        except Exception as err:
+            LOG.warning("Base-check diagnostic failed: %s", err)
+
     def _align_processor_state_statistics(self) -> None:
         """Trim stale checkpoint state statistics to the declared model dimension."""
         for processor_step in self.preprocessor.steps:
@@ -231,6 +239,76 @@ class Server:
             for name, value in state_stats.items():
                 if hasattr(value, "shape") and value.shape and value.shape[-1] > self.state_dim:
                     state_stats[name] = value[..., : self.state_dim]
+
+    def log_base_action_stats(self) -> None:
+        """Log the base(3) columns of the action normalization statistics.
+
+        This is a one-shot diagnostic to help choose between
+        base_action_mode = 'velocity' vs 'pose_delta' on the ROS side.
+
+        Interpretation (holonomic HSR base, safe envelope ~0.2-0.4 m/s):
+          - If |max| of base columns is in the 0.01-0.05 range -> training
+            values are small, consistent with POSE_DELTA (per-step displacement
+            in metres/radians, where delta/dt gives a sensible speed).
+          - If |max| of base columns is in the 0.1-0.5 range -> training
+            values are already in the velocity envelope, consistent with
+            VELOCITY (m/s and rad/s).
+          - If |max| > 1.0 these are almost certainly velocities, because no
+            teleop records 1 metre of translation per 100 ms step.
+        """
+        base_slice = slice(8, 11)
+        stats_dicts = []
+
+        # Modern checkpoint: pull action stats out of the postprocessor steps.
+        if self.postprocessor is not None:
+            for step in getattr(self.postprocessor, "steps", []):
+                step_stats = getattr(step, "stats", None)
+                if isinstance(step_stats, dict) and "action" in step_stats:
+                    stats_dicts.append(("postprocessor:" + type(step).__name__, step_stats["action"]))
+        if self.preprocessor is not None:
+            for step in getattr(self.preprocessor, "steps", []):
+                step_stats = getattr(step, "stats", None)
+                if isinstance(step_stats, dict) and "action" in step_stats:
+                    stats_dicts.append(("preprocessor:" + type(step).__name__, step_stats["action"]))
+        # Legacy fallback.
+        legacy = getattr(self, "stats", None)
+        if isinstance(legacy, dict):
+            stats_dicts.append(("legacy", legacy))
+
+        if not stats_dicts:
+            LOG.warning("[base-check] no action norm-stats found to inspect")
+            return
+
+        LOG.info("[base-check] ---- Action norm-stats, base columns [8:11] ----")
+        for source, bag in stats_dicts:
+            keys_of_interest = ("mean", "std", "min", "max", "q01", "q99",
+                                "action_mean", "action_std", "action_min",
+                                "action_max", "action_q01", "action_q99")
+            found = False
+            for key, value in (bag.items() if hasattr(bag, "items") else []):
+                if key not in keys_of_interest:
+                    continue
+                try:
+                    arr = np.asarray(value).reshape(-1)
+                    if arr.size < 11:
+                        continue
+                    base = arr[base_slice]
+                    LOG.info(
+                        "[base-check]   %-30s %-14s  base=[%.4f, %.4f, %.4f]",
+                        source, key, float(base[0]), float(base[1]), float(base[2]),
+                    )
+                    found = True
+                except Exception as err:
+                    LOG.warning("[base-check]   %s %s: unreadable (%s)", source, key, err)
+            if not found:
+                LOG.info("[base-check]   %s: no 11-D action stats fields present", source)
+
+        LOG.info(
+            "[base-check] HINT: |max|<=0.05 -> likely POSE_DELTA  |  "
+            "0.05<|max|<=1.0 -> ambiguous, watch sim motion  |  "
+            "|max|>1.0 -> almost certainly VELOCITY"
+        )
+        LOG.info("[base-check] ------------------------------------------------")
 
     def _select_state(self, state: np.ndarray) -> np.ndarray:
         if self.state_indices is not None:
@@ -315,6 +393,28 @@ async def handle(ws, server: Server):
             response = {"actions": actions.tolist()}
             latency_ms = (time.perf_counter() - t0) * 1000
             LOG.info("Inference OK, chunk shape %s, %.1f ms", actions.shape, latency_ms)
+
+            # Base diagnostic per chunk (only when we actually emit 11-D).
+            try:
+                if actions.ndim == 2 and actions.shape[1] >= 11:
+                    base_cols = actions[:, 8:11]
+                    abs_base = np.abs(base_cols)
+                    bmax = abs_base.max(axis=0)
+                    bmean = abs_base.mean(axis=0)
+                    # Assume client dt=0.1s for the implied-velocity readout.
+                    implied_vel = bmax / 0.1
+                    LOG.info(
+                        "[base-check] chunk T=%d  |max|=(x=%.4f y=%.4f th=%.4f)  "
+                        "|mean|=(x=%.4f y=%.4f th=%.4f)  "
+                        "if POSE_DELTA with dt=0.1s -> implied peak=(%.3f, %.3f, %.3f)",
+                        actions.shape[0],
+                        bmax[0], bmax[1], bmax[2],
+                        bmean[0], bmean[1], bmean[2],
+                        implied_vel[0], implied_vel[1], implied_vel[2],
+                    )
+            except Exception as diag_err:
+                LOG.warning("[base-check] chunk diagnostic failed: %s", diag_err)
+
             await ws.send(msgpack.packb(response, use_bin_type=True))
         except Exception as e:
             LOG.exception("Inference failed")
