@@ -35,3 +35,8 @@ datasets/
 .idea/
 .vscode/
 *.swp
+
+# Downloaded models, results and recordings
+hsr_eval/models/
+hsr_eval/results/
+*.bag
